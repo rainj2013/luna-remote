@@ -94,6 +94,7 @@ struct ClientHandler {
     decisions: Arc<StdMutex<HashMap<String, oneshot::Sender<bool>>>>,
     forwarded_routes: ForwardedRoutes,
     non_interactive: bool,
+    disconnect_reason: Arc<StdMutex<Option<String>>>,
 }
 
 type ForwardedRoutes =
@@ -101,6 +102,29 @@ type ForwardedRoutes =
 
 impl client::Handler for ClientHandler {
     type Error = anyhow::Error;
+
+    async fn disconnected(
+        &mut self,
+        reason: client::DisconnectReason<Self::Error>,
+    ) -> Result<(), Self::Error> {
+        let detail = match &reason {
+            client::DisconnectReason::ReceivedDisconnect(info) => {
+                format!("远端断开 SSH（{:?}）{}", info.reason_code, info.message)
+            }
+            client::DisconnectReason::Error(error) => match error.downcast_ref::<russh::Error>() {
+                Some(russh::Error::KeepaliveTimeout) => "SSH 保活未收到响应".into(),
+                Some(russh::Error::InactivityTimeout) => "SSH 客户端空闲超时".into(),
+                _ => format!("SSH 连接中断（{error}）"),
+            },
+        };
+        if let Ok(mut stored) = self.disconnect_reason.lock() {
+            stored.get_or_insert_with(|| format!("{} · {detail}", self.bookmark.name));
+        }
+        match reason {
+            client::DisconnectReason::ReceivedDisconnect(_) => Ok(()),
+            client::DisconnectReason::Error(error) => Err(error),
+        }
+    }
 
     async fn check_server_key(&mut self, key: &keys::PublicKey) -> Result<bool, Self::Error> {
         let fingerprint = key.fingerprint(HashAlg::Sha256).to_string();
@@ -182,6 +206,7 @@ pub struct ActiveSession {
     paused: AtomicBool,
     resume: Notify,
     closing: AtomicBool,
+    disconnect_reason: Arc<StdMutex<Option<String>>>,
 }
 
 impl ActiveSession {
@@ -295,6 +320,7 @@ impl SessionManager {
             paused: AtomicBool::new(false),
             resume: Notify::new(),
             closing: AtomicBool::new(false),
+            disconnect_reason: Arc::new(StdMutex::new(None)),
         });
         self.sessions
             .write()
@@ -367,7 +393,7 @@ impl SessionManager {
                 .clone()
                 .or_else(|| self.db.get_credential(&jump.id));
             let mut jump_handle = self
-                .open_connection(&active.summary().id, &jump, None, input.non_interactive)
+                .open_connection(&active, &jump, None, input.non_interactive)
                 .await
                 .context("跳板机连接失败")?;
             self.authenticate(&mut jump_handle, &jump, jump_credential.as_deref())
@@ -414,7 +440,7 @@ impl SessionManager {
             .or_else(|| self.db.get_credential(&active.bookmark.id));
         let mut handle = self
             .open_connection(
-                &active.summary().id,
+                &active,
                 &active.bookmark,
                 Some(transport),
                 input.non_interactive,
@@ -460,13 +486,15 @@ impl SessionManager {
 
     async fn open_connection(
         &self,
-        session_id: &str,
+        active: &ActiveSession,
         bookmark: &Bookmark,
         stream: Option<Transport>,
         non_interactive: bool,
     ) -> anyhow::Result<client::Handle<ClientHandler>> {
         let config = client::Config {
-            inactivity_timeout: Some(Duration::from_secs(20)),
+            // With keepalive enabled, let missed replies determine when to disconnect.
+            // russh's inactivity timer can expire before the next probe or its reply.
+            inactivity_timeout: (!bookmark.keepalive_enabled).then_some(Duration::from_secs(20)),
             keepalive_interval: bookmark
                 .keepalive_enabled
                 .then(|| Duration::from_secs(bookmark.keepalive_interval_seconds as u64)),
@@ -475,13 +503,14 @@ impl SessionManager {
             ..Default::default()
         };
         let handler = ClientHandler {
-            session_id: session_id.into(),
+            session_id: active.summary().id,
             bookmark: bookmark.clone(),
             app: self.app.clone(),
             db: self.db.clone(),
             decisions: self.decisions.clone(),
             forwarded_routes: self.forwarded_routes.clone(),
             non_interactive,
+            disconnect_reason: active.disconnect_reason.clone(),
         };
         match stream {
             Some(stream) => client::connect_stream(Arc::new(config), stream, handler).await,
@@ -626,11 +655,11 @@ impl SessionManager {
     ) {
         let mut decoder = Utf8Decoder::default();
         let session_id = active.summary().id;
+        let mut terminal_closed = false;
         while let Some(message) = reader.wait().await {
             while active.paused.load(Ordering::Acquire) && !active.closing.load(Ordering::Acquire) {
                 active.resume.notified().await;
             }
-            let mut should_break = false;
             let mut batch = String::new();
             let deadline = tokio::time::Instant::now() + Duration::from_millis(16);
             let mut pending = Some(message);
@@ -640,7 +669,7 @@ impl SessionManager {
                         batch.push_str(&decoder.push(&data))
                     }
                     ChannelMsg::Close | ChannelMsg::Eof => {
-                        should_break = true;
+                        terminal_closed = true;
                         break;
                     }
                     _ => {}
@@ -659,7 +688,7 @@ impl SessionManager {
                     data: batch,
                 }));
             }
-            if should_break {
+            if terminal_closed {
                 break;
             }
         }
@@ -671,7 +700,19 @@ impl SessionManager {
             }));
         }
         if !active.closing.swap(true, Ordering::AcqRel) {
-            active.set_summary(SessionStatus::Disconnected, None);
+            let reason = active
+                .disconnect_reason
+                .lock()
+                .ok()
+                .and_then(|stored| stored.clone())
+                .unwrap_or_else(|| {
+                    if terminal_closed {
+                        "远端关闭了交互终端".into()
+                    } else {
+                        "SSH 连接中断，未收到断开原因".into()
+                    }
+                });
+            active.set_summary(SessionStatus::Disconnected, Some(reason));
             self.emit(AppEvent::Session(active.summary()));
             self.sessions
                 .write()

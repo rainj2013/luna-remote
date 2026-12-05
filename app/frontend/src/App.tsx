@@ -792,6 +792,7 @@ export function App(): React.JSX.Element {
             {workspaceView === 'terminal' && activeBookmark && <button className="secondary-button" title={t('app.aiCommand')} onClick={() => setAiDialog(true)}><WandSparkles size={15} />{t('app.aiCommand')}</button>}
             {activeTab?.status === 'connected' && activeTab.sessionId && <button className="secondary-button" title={t('app.portForwarding')} onClick={() => setTunnelDialog(true)}><Network size={15} />{t('app.portForwarding')}</button>}
             {activeTab?.status === 'connected' && <button className="secondary-button" title={t('app.disconnect')} onClick={() => activeTab.sessionId && void window.api.sessions.disconnect(activeTab.sessionId).catch((error) => showError(errorMessage(error)))}><Power size={15} />{t('app.disconnect')}</button>}
+            {(activeTab?.status === 'disconnected' || activeTab?.status === 'error') && activeBookmark && <button className="secondary-button" title={t('common.connect')} onClick={() => openBookmark(activeBookmark, { tabKey: activeTab.key })}><Plug size={15} />{t('common.connect')}</button>}
           </div></div>
           <div className="session-stack">
             {tabs.map((tab) => { const bookmark = bookmarkMap.get(tab.bookmarkId); const reconnect = bookmark ? () => openBookmark(bookmark, { tabKey: tab.key }) : undefined; return <div key={tab.key} className={`session-view ${tab.key === activeKey ? 'active' : ''} ${workspaceView}`}>

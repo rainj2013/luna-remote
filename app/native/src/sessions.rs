@@ -3,7 +3,7 @@ use std::{
     io,
     pin::Pin,
     sync::{
-        Arc, Mutex as StdMutex, RwLock,
+        Arc, Mutex as StdMutex, RwLock, Weak,
         atomic::{AtomicBool, AtomicU8, Ordering},
     },
     time::Duration,
@@ -30,6 +30,9 @@ trait AsyncTransport: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> AsyncTransport for T {}
 type Transport = Pin<Box<dyn AsyncTransport>>;
 
+const SSH_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+const SSH_INTERACTIVE_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(80);
+const SSH_DISCONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const REMOTE_EXEC_TIMEOUT: Duration = Duration::from_secs(12);
 const REMOTE_LIST_EXEC_TIMEOUT: Duration = Duration::from_secs(6);
 const REMOTE_REMOVE_EXEC_TIMEOUT: Duration = Duration::from_secs(600);
@@ -93,6 +96,8 @@ struct ClientHandler {
     db: Arc<Database>,
     decisions: Arc<StdMutex<HashMap<String, oneshot::Sender<bool>>>>,
     forwarded_routes: ForwardedRoutes,
+    session: Weak<ActiveSession>,
+    is_jump_host: bool,
     non_interactive: bool,
 }
 
@@ -167,6 +172,25 @@ impl client::Handler for ClientHandler {
         }
         Ok(())
     }
+
+    async fn disconnected(
+        &mut self,
+        reason: client::DisconnectReason<Self::Error>,
+    ) -> Result<(), Self::Error> {
+        if let Some(session) = self.session.upgrade() {
+            if !session.closing.load(Ordering::Acquire) {
+                if let Some(message) = format_disconnect_reason(&reason, self.is_jump_host) {
+                    session.record_disconnect_reason(message);
+                }
+                session.transport_closed.store(true, Ordering::Release);
+                session.resume.notify_waiters();
+            }
+        }
+        match reason {
+            client::DisconnectReason::ReceivedDisconnect(_) => Ok(()),
+            client::DisconnectReason::Error(error) => Err(error),
+        }
+    }
 }
 
 pub struct ActiveSession {
@@ -182,6 +206,8 @@ pub struct ActiveSession {
     paused: AtomicBool,
     resume: Notify,
     closing: AtomicBool,
+    transport_closed: AtomicBool,
+    disconnect_reason: StdMutex<Option<String>>,
 }
 
 impl ActiveSession {
@@ -192,6 +218,19 @@ impl ActiveSession {
         let mut summary = self.summary.write().expect("session summary lock");
         summary.status = status;
         summary.error = error;
+    }
+    fn record_disconnect_reason(&self, reason: String) {
+        if let Ok(mut slot) = self.disconnect_reason.lock() {
+            if slot.is_none() {
+                *slot = Some(reason);
+            }
+        }
+    }
+    fn take_disconnect_reason(&self) -> Option<String> {
+        self.disconnect_reason
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take())
     }
 }
 
@@ -295,6 +334,8 @@ impl SessionManager {
             paused: AtomicBool::new(false),
             resume: Notify::new(),
             closing: AtomicBool::new(false),
+            transport_closed: AtomicBool::new(false),
+            disconnect_reason: StdMutex::new(None),
         });
         self.sessions
             .write()
@@ -304,7 +345,7 @@ impl SessionManager {
         let manager = self.clone();
         tauri::async_runtime::spawn(async move {
             if let Err(error) = manager.establish(active.clone(), input).await {
-                manager.fail(&active, error.to_string());
+                manager.fail(&active, error.to_string()).await;
             }
         });
         Ok(summary)
@@ -366,13 +407,20 @@ impl SessionManager {
                 .jump_credential
                 .clone()
                 .or_else(|| self.db.get_credential(&jump.id));
-            let mut jump_handle = self
-                .open_connection(&active.summary().id, &jump, None, input.non_interactive)
+            let jump_transport = connect_tcp(&jump.host, jump.port)
                 .await
                 .context("跳板机连接失败")?;
-            self.authenticate(&mut jump_handle, &jump, jump_credential.as_deref())
+            let mut jump_handle = self
+                .open_connection(&active, &jump, jump_transport, input.non_interactive, true)
                 .await
-                .context("跳板机认证失败")?;
+                .context("跳板机连接失败")?;
+            tokio::time::timeout(
+                SSH_CONNECT_TIMEOUT,
+                self.authenticate(&mut jump_handle, &jump, jump_credential.as_deref()),
+            )
+            .await
+            .map_err(|_| anyhow!("跳板机认证超时"))?
+            .context("跳板机认证失败")?;
             if input.remember_jump_credential {
                 if let Some(secret) = &input.jump_credential {
                     self.db
@@ -380,14 +428,17 @@ impl SessionManager {
                         .map_err(|error| anyhow!(error))?;
                 }
             }
-            let channel = jump_handle
-                .channel_open_direct_tcpip(
+            let channel = tokio::time::timeout(
+                SSH_CONNECT_TIMEOUT,
+                jump_handle.channel_open_direct_tcpip(
                     active.bookmark.host.clone(),
                     active.bookmark.port as u32,
                     "127.0.0.1",
                     0,
-                )
-                .await?;
+                ),
+            )
+            .await
+            .map_err(|_| anyhow!("通过跳板机连接目标主机超时"))??;
             let mut jump_slot = active.jump_handle.lock().await;
             if active.closing.load(Ordering::Acquire) {
                 return Err(anyhow!("连接已取消"));
@@ -396,17 +447,7 @@ impl SessionManager {
             drop(jump_slot);
             Box::pin(channel.into_stream())
         } else {
-            let stream = tokio::time::timeout(
-                Duration::from_secs(20),
-                tokio::net::TcpStream::connect((
-                    active.bookmark.host.as_str(),
-                    active.bookmark.port,
-                )),
-            )
-            .await
-            .map_err(|_| anyhow!("连接超时"))??;
-            stream.set_nodelay(true)?;
-            Box::pin(stream)
+            connect_tcp(&active.bookmark.host, active.bookmark.port).await?
         };
         let credential = input
             .credential
@@ -414,14 +455,19 @@ impl SessionManager {
             .or_else(|| self.db.get_credential(&active.bookmark.id));
         let mut handle = self
             .open_connection(
-                &active.summary().id,
+                &active,
                 &active.bookmark,
-                Some(transport),
+                transport,
                 input.non_interactive,
+                false,
             )
             .await?;
-        self.authenticate(&mut handle, &active.bookmark, credential.as_deref())
-            .await?;
+        tokio::time::timeout(
+            SSH_CONNECT_TIMEOUT,
+            self.authenticate(&mut handle, &active.bookmark, credential.as_deref()),
+        )
+        .await
+        .map_err(|_| anyhow!("SSH 认证超时"))??;
         if input.remember_credential {
             if let Some(secret) = &input.credential {
                 self.db
@@ -429,16 +475,23 @@ impl SessionManager {
                     .map_err(|error| anyhow!(error))?;
             }
         }
-        let channel = handle.channel_open_session().await?;
+        let channel = tokio::time::timeout(SSH_CONNECT_TIMEOUT, handle.channel_open_session())
+            .await
+            .map_err(|_| anyhow!("打开 SSH 会话超时"))??;
         let mut shell = active.shell.lock().await;
         let (cols, rows) = *active
             .terminal_size
             .lock()
             .map_err(|_| anyhow!("终端尺寸锁已损坏"))?;
-        channel
-            .request_pty(false, "xterm-256color", cols, rows, 0, 0, &[])
-            .await?;
-        channel.request_shell(true).await?;
+        tokio::time::timeout(
+            SSH_CONNECT_TIMEOUT,
+            channel.request_pty(false, "xterm-256color", cols, rows, 0, 0, &[]),
+        )
+        .await
+        .map_err(|_| anyhow!("分配终端 PTY 超时"))??;
+        tokio::time::timeout(SSH_CONNECT_TIMEOUT, channel.request_shell(true))
+            .await
+            .map_err(|_| anyhow!("启动远端 Shell 超时"))??;
         let (reader, writer) = channel.split();
         if active.closing.load(Ordering::Acquire) {
             return Err(anyhow!("连接已取消"));
@@ -460,40 +513,35 @@ impl SessionManager {
 
     async fn open_connection(
         &self,
-        session_id: &str,
+        active: &Arc<ActiveSession>,
         bookmark: &Bookmark,
-        stream: Option<Transport>,
+        stream: Transport,
         non_interactive: bool,
+        is_jump_host: bool,
     ) -> anyhow::Result<client::Handle<ClientHandler>> {
-        let config = client::Config {
-            inactivity_timeout: Some(Duration::from_secs(20)),
-            keepalive_interval: bookmark
-                .keepalive_enabled
-                .then(|| Duration::from_secs(bookmark.keepalive_interval_seconds as u64)),
-            keepalive_max: bookmark.keepalive_count_max as usize,
-            nodelay: true,
-            ..Default::default()
-        };
+        let config = build_ssh_client_config(bookmark);
         let handler = ClientHandler {
-            session_id: session_id.into(),
+            session_id: active.summary().id,
             bookmark: bookmark.clone(),
             app: self.app.clone(),
             db: self.db.clone(),
             decisions: self.decisions.clone(),
             forwarded_routes: self.forwarded_routes.clone(),
+            session: Arc::downgrade(active),
+            is_jump_host,
             non_interactive,
         };
-        match stream {
-            Some(stream) => client::connect_stream(Arc::new(config), stream, handler).await,
-            None => {
-                client::connect(
-                    Arc::new(config),
-                    (bookmark.host.as_str(), bookmark.port),
-                    handler,
-                )
-                .await
-            }
-        }
+        let handshake_timeout = if non_interactive {
+            SSH_CONNECT_TIMEOUT
+        } else {
+            SSH_INTERACTIVE_HANDSHAKE_TIMEOUT
+        };
+        tokio::time::timeout(
+            handshake_timeout,
+            client::connect_stream(Arc::new(config), stream, handler),
+        )
+        .await
+        .map_err(|_| anyhow!("SSH 握手超时"))?
     }
 
     async fn authenticate(
@@ -626,8 +674,12 @@ impl SessionManager {
     ) {
         let mut decoder = Utf8Decoder::default();
         let session_id = active.summary().id;
+        let mut clean_eof = false;
         while let Some(message) = reader.wait().await {
-            while active.paused.load(Ordering::Acquire) && !active.closing.load(Ordering::Acquire) {
+            while active.paused.load(Ordering::Acquire)
+                && !active.closing.load(Ordering::Acquire)
+                && !active.transport_closed.load(Ordering::Acquire)
+            {
                 active.resume.notified().await;
             }
             let mut should_break = false;
@@ -640,6 +692,7 @@ impl SessionManager {
                         batch.push_str(&decoder.push(&data))
                     }
                     ChannelMsg::Close | ChannelMsg::Eof => {
+                        clean_eof = true;
                         should_break = true;
                         break;
                     }
@@ -671,7 +724,11 @@ impl SessionManager {
             }));
         }
         if !active.closing.swap(true, Ordering::AcqRel) {
-            active.set_summary(SessionStatus::Disconnected, None);
+            self.cleanup_session(&session_id, &active).await;
+            let reason = active
+                .take_disconnect_reason()
+                .or_else(|| (!clean_eof).then(|| "SSH 连接已意外断开".into()));
+            active.set_summary(SessionStatus::Disconnected, reason);
             self.emit(AppEvent::Session(active.summary()));
             self.sessions
                 .write()
@@ -680,16 +737,49 @@ impl SessionManager {
         }
     }
 
-    fn fail(&self, active: &Arc<ActiveSession>, message: String) {
+    async fn cleanup_session(&self, session_id: &str, active: &ActiveSession) {
+        active.resume.notify_waiters();
+        if let Ok(mut decisions) = self.decisions.lock() {
+            decisions.remove(session_id);
+        }
+        let shell = active.shell.lock().await.take();
+        let handle = active.handle.lock().await.take();
+        let jump_handle = active.jump_handle.lock().await.take();
+        let _sftp = active.sftp.lock().await.take();
+        if let Some(shell) = shell.as_ref() {
+            let _ = tokio::time::timeout(SSH_DISCONNECT_TIMEOUT, shell.close()).await;
+        }
+        if let Some(handle) = handle.as_ref() {
+            let _ = tokio::time::timeout(
+                SSH_DISCONNECT_TIMEOUT,
+                handle.disconnect(Disconnect::ByApplication, "", "English"),
+            )
+            .await;
+        }
+        if let Some(handle) = jump_handle.as_ref() {
+            let _ = tokio::time::timeout(
+                SSH_DISCONNECT_TIMEOUT,
+                handle.disconnect(Disconnect::ByApplication, "", "English"),
+            )
+            .await;
+        }
+        if let Ok(mut routes) = self.forwarded_routes.lock() {
+            routes.retain(|(id, _), _| id != session_id);
+        }
+    }
+
+    async fn fail(&self, active: &Arc<ActiveSession>, message: String) {
         if active.closing.swap(true, Ordering::AcqRel) {
             return;
         }
+        let session_id = active.summary().id;
+        self.cleanup_session(&session_id, active).await;
         active.set_summary(SessionStatus::Error, Some(message));
         self.emit(AppEvent::Session(active.summary()));
         self.sessions
             .write()
             .expect("sessions lock")
-            .remove(&active.summary().id);
+            .remove(&session_id);
     }
 
     pub async fn write(&self, id: &str, data: String) -> Result<(), String> {
@@ -728,27 +818,7 @@ impl SessionManager {
     pub async fn disconnect(&self, id: &str) -> Result<(), String> {
         let active = self.get(id)?;
         active.closing.store(true, Ordering::Release);
-        active.resume.notify_waiters();
-        let shell = active.shell.lock().await.take();
-        let handle = active.handle.lock().await.take();
-        let jump_handle = active.jump_handle.lock().await.take();
-        let _sftp = active.sftp.lock().await.take();
-        if let Some(shell) = shell.as_ref() {
-            let _ = shell.close().await;
-        }
-        if let Some(handle) = handle.as_ref() {
-            let _ = handle
-                .disconnect(Disconnect::ByApplication, "", "English")
-                .await;
-        }
-        if let Some(handle) = jump_handle.as_ref() {
-            let _ = handle
-                .disconnect(Disconnect::ByApplication, "", "English")
-                .await;
-        }
-        if let Ok(mut routes) = self.forwarded_routes.lock() {
-            routes.retain(|(session_id, _), _| session_id != id);
-        }
+        self.cleanup_session(id, &active).await;
         active.set_summary(SessionStatus::Disconnected, None);
         self.emit(AppEvent::Session(active.summary()));
         self.sessions
@@ -1254,6 +1324,72 @@ impl SessionManager {
     }
 }
 
+fn build_ssh_client_config(bookmark: &Bookmark) -> client::Config {
+    // Keep `inactivity_timeout` disabled so idle sessions are never dropped
+    // prematurely; liveness detection is driven solely by SSH keepalives when
+    // enabled (matching OpenSSH ServerAliveInterval / ServerAliveCountMax).
+    client::Config {
+        inactivity_timeout: None,
+        keepalive_interval: bookmark
+            .keepalive_enabled
+            .then(|| Duration::from_secs(bookmark.keepalive_interval_seconds.clamp(5, 300) as u64)),
+        keepalive_max: bookmark.keepalive_count_max.clamp(1, 10) as usize,
+        nodelay: true,
+        ..Default::default()
+    }
+}
+
+async fn connect_tcp(host: &str, port: u16) -> anyhow::Result<Transport> {
+    let stream = tokio::time::timeout(
+        SSH_CONNECT_TIMEOUT,
+        tokio::net::TcpStream::connect((host, port)),
+    )
+    .await
+    .map_err(|_| anyhow!("连接超时"))??;
+    stream.set_nodelay(true)?;
+    Ok(Box::pin(stream))
+}
+
+fn format_disconnect_reason(
+    reason: &client::DisconnectReason<anyhow::Error>,
+    is_jump_host: bool,
+) -> Option<String> {
+    let prefix = if is_jump_host { "跳板机" } else { "" };
+    match reason {
+        client::DisconnectReason::ReceivedDisconnect(info) => {
+            if matches!(info.reason_code, Disconnect::ByApplication)
+                && info.message.trim().is_empty()
+            {
+                return None;
+            }
+            let detail = info.message.trim();
+            if detail.is_empty() {
+                Some(format!("{prefix}远端已断开连接（{:?}）", info.reason_code))
+            } else {
+                Some(format!("{prefix}远端已断开连接：{detail}"))
+            }
+        }
+        client::DisconnectReason::Error(error) => {
+            if let Some(ssh_error) = error.downcast_ref::<russh::Error>() {
+                return match ssh_error {
+                    russh::Error::KeepaliveTimeout => {
+                        Some(format!("{prefix}保活探测超时，连接已断开"))
+                    }
+                    russh::Error::InactivityTimeout => {
+                        Some(format!("{prefix}连接无响应超时，已断开"))
+                    }
+                    russh::Error::Disconnect => Some(format!("{prefix}连接已断开")),
+                    russh::Error::IO(io_err) => {
+                        Some(format!("{prefix}网络连接已断开：{io_err}"))
+                    }
+                    other => Some(format!("{prefix}SSH 连接异常断开：{other}")),
+                };
+            }
+            Some(format!("{prefix}SSH 连接异常断开：{error}"))
+        }
+    }
+}
+
 fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\"'\"'"))
 }
@@ -1335,10 +1471,94 @@ impl Utf8Decoder {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
+    use russh::{Disconnect, client};
+
     use super::{
-        EntryKind, REMOTE_LIST_MARKER, REMOTE_LIST_SCRIPT, Utf8Decoder, parse_remote_entries,
+        AuthType, Bookmark, EntryKind, REMOTE_LIST_MARKER, REMOTE_LIST_SCRIPT, Utf8Decoder,
+        build_ssh_client_config, format_disconnect_reason, parse_remote_entries,
         protect_remote_home, remote_list_command, remote_remove_command, shell_quote,
     };
+
+    fn sample_bookmark(keepalive_enabled: bool, interval: u32, count_max: u32) -> Bookmark {
+        Bookmark {
+            id: "bm-1".into(),
+            name: "prod".into(),
+            host: "10.0.0.1".into(),
+            port: 22,
+            username: "root".into(),
+            auth_type: AuthType::Password,
+            private_key_path: String::new(),
+            jump_bookmark_id: String::new(),
+            group_name: String::new(),
+            favorite: false,
+            last_connected_at: String::new(),
+            keepalive_enabled,
+            keepalive_interval_seconds: interval,
+            keepalive_count_max: count_max,
+            note: String::new(),
+            has_saved_credential: false,
+            sort_order: 0,
+            created_at: String::new(),
+            updated_at: String::new(),
+        }
+    }
+
+    #[test]
+    fn ssh_client_config_disables_inactivity_timeout_and_respects_keepalive() {
+        let disabled = build_ssh_client_config(&sample_bookmark(false, 15, 3));
+        assert_eq!(disabled.inactivity_timeout, None);
+        assert_eq!(disabled.keepalive_interval, None);
+        assert_eq!(disabled.keepalive_max, 3);
+        assert!(disabled.nodelay);
+
+        let long_interval = build_ssh_client_config(&sample_bookmark(true, 60, 5));
+        assert_eq!(long_interval.inactivity_timeout, None);
+        assert_eq!(long_interval.keepalive_interval, Some(Duration::from_secs(60)));
+        assert_eq!(long_interval.keepalive_max, 5);
+
+        let clamped_low = build_ssh_client_config(&sample_bookmark(true, 1, 0));
+        assert_eq!(clamped_low.keepalive_interval, Some(Duration::from_secs(5)));
+        assert_eq!(clamped_low.keepalive_max, 1);
+
+        let clamped_high = build_ssh_client_config(&sample_bookmark(true, 999, 99));
+        assert_eq!(clamped_high.keepalive_interval, Some(Duration::from_secs(300)));
+        assert_eq!(clamped_high.keepalive_max, 10);
+    }
+
+    #[test]
+    fn formats_disconnect_reasons_for_direct_and_jump_sessions() {
+        let keepalive_err = client::DisconnectReason::Error(anyhow::Error::from(
+            russh::Error::KeepaliveTimeout,
+        ));
+        assert_eq!(
+            format_disconnect_reason(&keepalive_err, false).as_deref(),
+            Some("保活探测超时，连接已断开")
+        );
+        assert_eq!(
+            format_disconnect_reason(&keepalive_err, true).as_deref(),
+            Some("跳板机保活探测超时，连接已断开")
+        );
+
+        let clean_bye = client::DisconnectReason::ReceivedDisconnect(client::RemoteDisconnectInfo {
+            reason_code: Disconnect::ByApplication,
+            message: String::new(),
+            lang_tag: String::new(),
+        });
+        assert_eq!(format_disconnect_reason(&clean_bye, false), None);
+
+        let server_kick =
+            client::DisconnectReason::ReceivedDisconnect(client::RemoteDisconnectInfo {
+                reason_code: Disconnect::ConnectionLost,
+                message: "idle timeout".into(),
+                lang_tag: String::new(),
+            });
+        assert_eq!(
+            format_disconnect_reason(&server_kick, false).as_deref(),
+            Some("远端已断开连接：idle timeout")
+        );
+    }
 
     #[test]
     fn quotes_remote_command_arguments() {

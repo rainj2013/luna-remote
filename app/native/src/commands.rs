@@ -402,9 +402,11 @@ pub fn bookmarks_import_ssh_config(
                 .map(|item| item.group_name.clone())
                 .unwrap_or_else(|| "SSH Config".into()),
             favorite: current.is_some_and(|item| item.favorite),
-            keepalive_enabled: true,
-            keepalive_interval_seconds: 15,
-            keepalive_count_max: 3,
+            keepalive_enabled: current.map(|item| item.keepalive_enabled).unwrap_or(true),
+            keepalive_interval_seconds: current
+                .map(|item| item.keepalive_interval_seconds)
+                .unwrap_or(15),
+            keepalive_count_max: current.map(|item| item.keepalive_count_max).unwrap_or(3),
             note: current.map(|item| item.note.clone()).unwrap_or_default(),
         })?;
         imported.insert(entry.alias.to_ascii_lowercase(), saved);

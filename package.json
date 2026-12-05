@@ -1,6 +1,6 @@
 {
   "name": "luna-remote",
-  "version": "1.3.2",
+  "version": "1.3.3",
   "description": "Cross-platform SSH and SFTP desktop client",
   "license": "MIT",
   "type": "module",

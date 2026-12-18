@@ -99,6 +99,7 @@ export async function createTauriApi(): Promise<AppApi> {
       pickBundle: () => call('deployments_pick_bundle'),
       importBundle: (bookmarkId, tasks) => call('deployments_import_bundle', { bookmarkId, tasks }),
       tree: (workspace, path) => call('deployments_tree', { workspace, path }),
+      search: (workspace, query) => call('deployments_search', { workspace, query }),
       preview: (profile, requestId) => call('deployments_preview', { profile, requestId }),
       execute: (id, sessionId, archiveFileName, requestId) => call('deployments_execute', { id, sessionId, archiveFileName, requestId }),
       confirm: (runId) => call('deployments_confirm', { runId }),

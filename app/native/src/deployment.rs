@@ -29,7 +29,8 @@ use crate::{
     models::{
         ArchiveFormat, AuthType, ConnectInput, DeploymentFile, DeploymentPreview,
         DeploymentPreviewProgress, DeploymentProgress, DeploymentHookTemplate, AppEvent,
-        DeploymentProfile, DeploymentRun, DirectoryEntry, EntryKind, SessionStatus, SessionSummary,
+        DeploymentProfile, DeploymentRun, DeploymentSearchItem, DeploymentSearchResult,
+        DirectoryEntry, EntryKind, SessionStatus, SessionSummary,
     },
     sessions::SessionManager,
 };
@@ -103,6 +104,111 @@ fn remote_directory(value: &str) -> Result<String, String> {
 
 fn remote_join(directory: &str, relative: &str) -> String {
     format!("{}/{}", directory.trim_end_matches('/'), relative)
+}
+
+fn search_workspace(workspace: &str, query: &str) -> Result<DeploymentSearchResult, String> {
+    const MAX_RESULTS: usize = 300;
+    const MAX_SCANNED: usize = 60_000;
+    const SKIPPED_DIRS: [&str; 3] = [".git", ".svn", ".hg"];
+
+    let root = Path::new(workspace);
+    if !root.is_absolute()
+        || !root.is_dir()
+        || fs::symlink_metadata(root)
+            .map_err(|e| e.to_string())?
+            .file_type()
+            .is_symlink()
+    {
+        return Err("工作区目录不存在".into());
+    }
+    let normalized = query.trim().to_lowercase();
+    let tokens = normalized.split_whitespace().collect::<Vec<_>>();
+    if tokens.is_empty() {
+        return Ok(DeploymentSearchResult {
+            items: Vec::new(),
+            truncated: false,
+        });
+    }
+    let mut items = Vec::new();
+    let mut truncated = false;
+    let mut scanned = 0usize;
+    let walker = walkdir::WalkDir::new(root)
+        .follow_links(false)
+        .sort_by_file_name()
+        .into_iter()
+        .filter_entry(|entry| {
+            if entry.depth() == 0 {
+                return true;
+            }
+            let name = entry.file_name().to_string_lossy();
+            !(entry.file_type().is_dir()
+                && SKIPPED_DIRS.iter().any(|dir| *dir == name.as_ref()))
+        });
+    for entry in walker {
+        let entry = match entry {
+            Ok(value) => value,
+            Err(_) => continue,
+        };
+        if entry.depth() == 0 {
+            continue;
+        }
+        let file_type = entry.file_type();
+        if file_type.is_symlink() || (!file_type.is_file() && !file_type.is_dir()) {
+            continue;
+        }
+        scanned += 1;
+        if scanned > MAX_SCANNED {
+            truncated = true;
+            break;
+        }
+        let relative = match relative_from_path(root, entry.path()) {
+            Ok(value) => value,
+            Err(_) => continue,
+        };
+        let relative_lower = relative.to_lowercase();
+        if !tokens.iter().all(|token| relative_lower.contains(*token)) {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let size = if file_type.is_file() {
+            entry.metadata().ok().map(|meta| meta.len())
+        } else {
+            None
+        };
+        items.push(DeploymentSearchItem {
+            path: relative,
+            name,
+            kind: if file_type.is_dir() {
+                EntryKind::Directory
+            } else {
+                EntryKind::File
+            },
+            size,
+        });
+        if items.len() > MAX_RESULTS {
+            truncated = true;
+            break;
+        }
+    }
+    items.truncate(MAX_RESULTS);
+    items.sort_by(|left, right| {
+        let rank = |item: &DeploymentSearchItem| {
+            let name = item.name.to_lowercase();
+            if name == normalized {
+                0
+            } else if name.starts_with(&normalized) {
+                1
+            } else if name.contains(&normalized) {
+                2
+            } else {
+                3
+            }
+        };
+        rank(left)
+            .cmp(&rank(right))
+            .then_with(|| left.path.to_lowercase().cmp(&right.path.to_lowercase()))
+    });
+    Ok(DeploymentSearchResult { items, truncated })
 }
 
 fn archive_name(profile: &DeploymentProfile, timestamp: &str) -> String {
@@ -1389,6 +1495,17 @@ pub fn deployments_tree(
 ) -> Result<Vec<DirectoryEntry>, String> {
     state.deployments.tree(&workspace, &path)
 }
+
+#[tauri::command]
+pub async fn deployments_search(
+    workspace: String,
+    query: String,
+) -> Result<DeploymentSearchResult, String> {
+    tauri::async_runtime::spawn_blocking(move || search_workspace(&workspace, &query))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
 #[tauri::command]
 pub async fn deployments_preview(
     state: State<'_, AppState>,
@@ -1838,6 +1955,30 @@ mod tests {
         assert!(normal_relative("../secret").is_err());
         assert!(normal_relative("/absolute").is_err());
         assert!(remote_directory("/srv/../etc").is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn workspace_search_matches_name_or_path_terms_and_skips_vcs_dirs() {
+        let root = std::env::temp_dir().join(format!("luna-search-test-{}", Uuid::new_v4()));
+        fs::create_dir_all(root.join("src/components")).unwrap();
+        fs::create_dir_all(root.join(".git/objects")).unwrap();
+        fs::write(root.join("src/components/Button.tsx"), b"hello").unwrap();
+        fs::write(root.join("src/components/Input.tsx"), b"hello").unwrap();
+        fs::write(root.join(".git/objects/button"), b"hello").unwrap();
+
+        let by_name = search_workspace(root.to_str().unwrap(), "button").unwrap();
+        assert_eq!(by_name.items.len(), 1);
+        assert_eq!(by_name.items[0].path, "src/components/Button.tsx");
+        assert_eq!(by_name.items[0].size, Some(5));
+        assert!(matches!(by_name.items[0].kind, EntryKind::File));
+
+        let by_terms = search_workspace(root.to_str().unwrap(), "components tsx").unwrap();
+        assert_eq!(by_terms.items.len(), 2);
+        assert!(search_workspace(root.to_str().unwrap(), "  ")
+            .unwrap()
+            .items
+            .is_empty());
         fs::remove_dir_all(root).unwrap();
     }
 

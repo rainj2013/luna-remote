@@ -707,6 +707,22 @@ pub struct DeploymentFile {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct DeploymentSearchItem {
+    pub path: String,
+    pub name: String,
+    pub kind: EntryKind,
+    pub size: Option<u64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeploymentSearchResult {
+    pub items: Vec<DeploymentSearchItem>,
+    pub truncated: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DeploymentPreview {
     pub files: Vec<DeploymentFile>,
     pub total_size: u64,

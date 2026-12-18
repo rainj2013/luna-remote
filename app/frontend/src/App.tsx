@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { ArrowRight, Bookmark as BookmarkIcon, BookMarked, Bot, Check, ChevronDown, ChevronRight, CircleHelp, CirclePlus, Copy, CornerDownLeft, Download, Edit3, ExternalLink, Eye, EyeOff, File, FileInput, FileJson2, Folder, FolderOpen, FolderPlus, GripVertical, History as HistoryIcon, Image as ImageIcon, Info, KeyRound, Languages, Maximize2, Minimize2, Minus, Monitor, Moon, Network, Palette, PanelLeftClose, PanelLeftOpen, Play, Plug, Power, Rocket, Search, Send, Server, Settings as SettingsIcon, ShieldAlert, Square, SquareTerminal, Star, Sun, Trash2, Upload, WandSparkles, X } from 'lucide-react'
-import { BUNDLED_TERMINAL_FONT, DEFAULT_AI_SETTINGS, DEFAULT_TERMINAL_SETTINGS, type AiCommandHistoryEntry, type AiCommandSuggestion, type AiProvider, type AiRawExchange, type AiRiskAssessment, type AiSettings, type AiSettingsInput, type AiShell, type AiThinkingMode, type AppEvent, type AppIconId, type AppIconSettings, type AppLanguage, type Bookmark, type BookmarkInput, type ConflictResolution, type ConnectInput, type DeploymentBundle, type DeploymentPreview, type DeploymentPreviewProgress, type DeploymentProgress, type DeploymentRun, type DeploymentProfile, type DirectoryEntry, type HostKeyPrompt, type PortForwardProfile, type SavedCommand, type SavedCommandInput, type SessionStatus, type SshConfigPreview, type TerminalSettings, type TransferTask, type TunnelSummary, type UiTheme, type WebApiConfig, type WebApiStatus } from './types'
+import { ArrowRight, Bookmark as BookmarkIcon, BookMarked, Bot, Check, ChevronDown, ChevronRight, CircleHelp, CirclePlus, ClipboardPaste, Copy, CornerDownLeft, Download, Edit3, ExternalLink, Eye, EyeOff, File, FileInput, FileJson2, Folder, FolderOpen, FolderPlus, GripVertical, History as HistoryIcon, Image as ImageIcon, Info, KeyRound, Languages, Maximize2, Minimize2, Minus, Monitor, Moon, Network, Palette, PanelLeftClose, PanelLeftOpen, Play, Plug, Power, Rocket, Search, Send, Server, Settings as SettingsIcon, ShieldAlert, Square, SquareTerminal, Star, Sun, Trash2, Upload, WandSparkles, X } from 'lucide-react'
+import { BUNDLED_TERMINAL_FONT, DEFAULT_AI_SETTINGS, DEFAULT_TERMINAL_SETTINGS, type AiCommandHistoryEntry, type AiCommandSuggestion, type AiProvider, type AiRawExchange, type AiRiskAssessment, type AiSettings, type AiSettingsInput, type AiShell, type AiThinkingMode, type AppEvent, type AppIconId, type AppIconSettings, type AppLanguage, type Bookmark, type BookmarkInput, type ConflictResolution, type ConnectInput, type DeploymentBundle, type DeploymentPreview, type DeploymentPreviewProgress, type DeploymentProgress, type DeploymentRun, type DeploymentProfile, type DeploymentSearchResult, type DirectoryEntry, type HostKeyPrompt, type PortForwardProfile, type SavedCommand, type SavedCommandInput, type SessionStatus, type SshConfigPreview, type TerminalSettings, type TransferTask, type TunnelSummary, type UiTheme, type WebApiConfig, type WebApiStatus } from './types'
 import { TerminalPane, type TerminalPaneHandle } from './components/TerminalPane'
 import { SftpPane } from './components/SftpPane'
 import { HelpDialog } from './components/HelpDialog'
@@ -1151,16 +1151,135 @@ function DeploymentPreviewTree({ files, root, archive }: { files: DeploymentPrev
   return <div className="deployment-preview-tree"><div className="deployment-preview-tree-root">{archive ? <File size={16} /> : <FolderOpen size={16} />}<strong title={root}>{root}</strong>{archive && <small>{root.endsWith('.tar.gz') ? 'tar.gz' : 'ZIP'}</small>}</div><ul>{nodes.map((node) => <DeploymentPreviewBranch key={node.path} node={node} />)}</ul></div>
 }
 
-function DeploymentAiComposer({ archiveEnabled, archiveFormat, hasCommand, settings, onUse, onSettings, onClose }: { archiveEnabled: boolean; archiveFormat: DeploymentProfile['archiveFormat']; hasCommand: boolean; settings: AiSettings; onUse(command: string): void; onSettings(): void; onClose(): void }): React.JSX.Element {
-  const { t } = useI18n()
+function cleanPastedDeploymentScript(text: string): string {
+  const trimmed = text.replace(/^\uFEFF/, '').trim()
+  if (!trimmed) return ''
+  const fenced = trimmed.match(/```(?:bash|sh|shell)[^\r\n]*\r?\n([\s\S]*?)```/i) ?? trimmed.match(/```[^\r\n]*\r?\n([\s\S]*?)```/)
+  return (fenced?.[1] ?? trimmed).trim()
+}
+
+function deploymentWorkspaceName(workspace: string): string {
+  return workspace.replace(/[\\/]+$/, '').split(/[\\/]/).filter(Boolean).pop() ?? ''
+}
+
+function buildDeploymentPrompt({ language, requirement, profile, previewData, variableLines }: { language: AppLanguage; requirement: string; profile: DeploymentProfile; previewData: DeploymentPreview | null; variableLines: string }): string {
+  const chinese = language === 'zh-CN'
+  const workspaceName = deploymentWorkspaceName(profile.workspace) || (chinese ? '未命名工作区' : 'unnamed-workspace')
+  const taskName = profile.name.trim() || (chinese ? '未命名任务' : 'Untitled task')
+  const archiveExt = profile.archiveFormat === 'tarGz' ? 'tar.gz' : 'zip'
+  const included = profile.selection.included.map((rule) => (rule === '.' ? (chinese ? '整个工作区' : 'whole workspace') : rule))
+  const excluded = profile.selection.excluded.map((rule) => (rule === '.' ? (chinese ? '整个工作区' : 'whole workspace') : rule))
+  const maxPromptFiles = 400
+  const fileList = previewData
+    ? (chinese
+        ? `共 ${previewData.files.length} 个文件，总大小 ${formatFileSize(previewData.totalSize)}${previewData.archiveFileName ? `；压缩包文件名 ${previewData.archiveFileName}` : ''}\n${previewData.files.slice(0, maxPromptFiles).map((file) => `- ${file.relativePath} (${formatFileSize(file.size)})`).join('\n')}${previewData.files.length > maxPromptFiles ? `\n- …另有 ${previewData.files.length - maxPromptFiles} 个文件未列出` : ''}`
+        : `${previewData.files.length} files, total ${formatFileSize(previewData.totalSize)}${previewData.archiveFileName ? `; archive name ${previewData.archiveFileName}` : ''}\n${previewData.files.slice(0, maxPromptFiles).map((file) => `- ${file.relativePath} (${formatFileSize(file.size)})`).join('\n')}${previewData.files.length > maxPromptFiles ? `\n- ...and ${previewData.files.length - maxPromptFiles} more files not listed` : ''}`)
+    : (chinese ? '尚未生成上传预览，最终文件清单未知（用户可以回到部署弹窗先点击“预览上传内容”）。' : 'No upload preview yet, so the final file list is unknown (the user can run Preview upload in Luna Remote first).')
+  const uploadMode = profile.archiveEnabled
+    ? (chinese ? `单个压缩包（${archiveExt}）；FILE_NAME / FILE_PATH 指向该压缩包，文件名格式为 ${workspaceName}_yyyyMMddHHmmss.${archiveExt}` : `single ${archiveExt} archive; FILE_NAME / FILE_PATH point to it; the filename is ${workspaceName}_yyyyMMddHHmmss.${archiveExt}`)
+    : (chinese ? '逐个文件上传，保持工作区相对路径；只选一个文件时 FILE_NAME / FILE_PATH 指向该文件，多个文件时为空' : 'individual files uploaded with their relative paths; FILE_NAME / FILE_PATH point to the file when exactly one file is selected and are empty for multiple files')
+  const currentScript = profile.shellTemplate.trim()
+    ? (chinese
+        ? `\n\n## 当前 Shell 模板（如有需要请在此基础上修改，不要丢失仍然需要的行为）\n\`\`\`bash\n${profile.shellTemplate.trim()}\n\`\`\``
+        : `\n\n## Existing Shell template (revise it if needed without losing required behavior)\n\`\`\`bash\n${profile.shellTemplate.trim()}\n\`\`\``)
+    : ''
+  if (chinese) {
+    return [
+      '你是一名熟悉 Linux 运维与 Bash 的部署脚本工程师。请为 Luna Remote 的“部署后执行 Shell”功能编写一段可直接使用的 Bash 脚本。',
+      '',
+      '## 运行环境与限制',
+      '- 文件上传完成后，远端以 `bash -lc` 执行这段脚本，并分配伪终端（PTY）。不要额外再用 `bash -lc` 包装，直接输出脚本正文。',
+      "- 执行通道不支持交互式密码输入。需要提权时请使用 `sudo -n`；如果提权命令依赖 Bash 语法、管道或重定向，请把整段操作放进 `sudo -n bash -lc '...'`，并注意 sudo 默认不会保留部署环境变量。",
+      '- 应用执行前会注入以下环境变量。模板中既可直接使用 `$变量名`，也可使用 `{{变量名}}` 占位符（应用会把占位符替换成安全的 Shell 展开，因此不要再给占位符额外套引号）：',
+      variableLines,
+      '- 不要把 UPLOAD_DIR 当作最终部署目录，除非用户需求明确说明。',
+      '',
+      '## 当前部署任务上下文',
+      `- 任务名称：${taskName}`,
+      `- 本地工作区：${profile.workspace || '未选择'}`,
+      `- 工作区目录名：${workspaceName}`,
+      `- 上传目标目录：${profile.remoteDirectory || '/'}`,
+      `- 上传方式：${uploadMode}`,
+      `- 选择规则（包含）：${included.length ? included.join(', ') : '无'}`,
+      `- 选择规则（排除）：${excluded.length ? excluded.join(', ') : '无'}`,
+      `- 已选文件信息：${fileList}`,
+      currentScript,
+      '',
+      '## 用户需求',
+      requirement.trim() || '（未填写）',
+      '',
+      '## 输出要求',
+      '- 只输出一个 ```bash 代码块，里面是可直接粘贴到 Luna Remote Shell 模板的完整脚本；不要输出代码块之外的说明。',
+      '- 脚本要正确处理包含空格、中文、引号的路径；不要假设未提供的远端环境或具体绝对路径。',
+      '- 必要的假设写在脚本开头的注释中，并在关键步骤失败时及时退出。',
+    ].join('\n')
+  }
+  return [
+    'You are a deployment-script engineer experienced in Linux administration and Bash. Write a ready-to-use Bash script for the Luna Remote "Run Shell after upload" deployment feature.',
+    '',
+    '## Runtime environment and constraints',
+    '- After the upload finishes, the remote host executes the script via `bash -lc` with a PTY. Do not wrap it in another `bash -lc`; return the script body directly.',
+    "- The execution channel cannot enter interactive passwords. Use `sudo -n` when privilege escalation is needed. If a privileged operation depends on Bash syntax, pipes, or redirection, wrap the whole operation in `sudo -n bash -lc '...'`, and remember that sudo does not preserve deployment environment variables by default.",
+    '- The app injects the following environment variables. The template may use either `$NAME` or `{{NAME}}` placeholders (the app converts placeholders into safe Shell expansions, so do not quote the placeholders again):',
+    variableLines,
+    '- Do not treat UPLOAD_DIR as the final deployment directory unless the user request says so.',
+    '',
+    '## Current deployment context',
+    `- Task name: ${taskName}`,
+    `- Local workspace: ${profile.workspace || 'not selected'}`,
+    `- Workspace directory name: ${workspaceName}`,
+    `- Upload destination directory: ${profile.remoteDirectory || '/'}`,
+    `- Upload mode: ${uploadMode}`,
+    `- Selection rules (included): ${included.length ? included.join(', ') : 'none'}`,
+    `- Selection rules (excluded): ${excluded.length ? excluded.join(', ') : 'none'}`,
+    `- Selected files: ${fileList}`,
+    currentScript,
+    '',
+    '## User request',
+    requirement.trim() || '(not provided)',
+    '',
+    '## Output requirements',
+    '- Output exactly one ```bash fenced code block containing the complete script ready to paste into the Luna Remote Shell template; no prose outside the code block.',
+    '- Handle paths containing spaces, Unicode, and quotes safely. Do not assume unstated remote environments or concrete absolute paths.',
+    '- Put necessary assumptions in comments at the top of the script and fail fast on critical steps.',
+  ].join('\n')
+}
+
+function DeploymentAiComposer({ profile, previewData, hasCommand, settings, onUse, onSettings, onClose }: { profile: DeploymentProfile; previewData: DeploymentPreview | null; hasCommand: boolean; settings: AiSettings; onUse(command: string): void; onSettings(): void; onClose(): void }): React.JSX.Element {
+  const { t, language } = useI18n()
   const [requirement, setRequirement] = useState('')
+  const [promptDraft, setPromptDraft] = useState<string | null>(null)
+  const [copied, setCopied] = useState(false)
+  const copyTimerRef = useRef<number | null>(null)
   const [suggestion, setSuggestion] = useState<AiCommandSuggestion | null>(null)
   const [draftCommand, setDraftCommand] = useState('')
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
+  useEffect(() => () => { if (copyTimerRef.current) window.clearTimeout(copyTimerRef.current) }, [])
+  useEffect(() => { setPromptDraft(null) }, [requirement])
+  const variableLines = deploymentVariables.map((variable) => `- ${variable.name}: ${t(variable.descriptionKey)}`).join('\n')
   const variableContext = deploymentVariables.map((variable) => variable.name + ': ' + t(variable.descriptionKey)).join('\n')
+  const externalPrompt = buildDeploymentPrompt({ language, requirement, profile, previewData, variableLines })
+  const effectivePrompt = promptDraft ?? externalPrompt
+  const copyPrompt = async (): Promise<void> => {
+    if (!effectivePrompt.trim()) return
+    try {
+      await window.api.system.writeClipboard(effectivePrompt)
+      setError('')
+      setCopied(true)
+      if (copyTimerRef.current) window.clearTimeout(copyTimerRef.current)
+      copyTimerRef.current = window.setTimeout(() => setCopied(false), 2000)
+    } catch (copyError) { setError(errorMessage(copyError)) }
+  }
+  const pasteScript = async (): Promise<void> => {
+    try {
+      const text = cleanPastedDeploymentScript(await window.api.system.readClipboard())
+      if (!text) { setError(t('deployment.aiClipboardEmpty')); return }
+      setError(''); setDraftCommand(text); setSuggestion(null)
+    } catch (pasteError) { setError(errorMessage(pasteError)) }
+  }
   const generate = async (): Promise<void> => {
-    if (!requirement.trim()) return
+    if (!requirement.trim() || !settings.model.trim()) return
     const context = [
       'Generate a readable Bash script for a deployment Shell template. Put separate steps on separate lines and indent control blocks. It runs remotely after the upload, inside bash -lc. Do not include another bash -lc wrapper.',
       'The SSH execution channel allocates a PTY but does not provide interactive password input. If sudo is needed, use sudo -n so a password requirement fails immediately. For a privileged Bash-specific command or redirection, put the whole privileged operation inside sudo -n bash -lc, and do not assume sudo preserves deployment environment variables.',
@@ -1168,7 +1287,7 @@ function DeploymentAiComposer({ archiveEnabled, archiveFormat, hasCommand, setti
       variableContext,
       'UPLOAD_DIR is only the remote upload directory. The final deployment directory may be elsewhere after the script extracts or copies the uploaded files. Do not treat UPLOAD_DIR as the final deployment directory unless the user explicitly says so.',
       'Reference variables as unquoted template placeholders, for example {{UPLOAD_DIR}} and {{FILE_PATH}}. The app converts each placeholder to a safely quoted Shell expansion at execution time. Do not wrap placeholders in additional quotes.',
-      archiveEnabled ? `Upload mode: one ${archiveFormat === 'tarGz' ? 'tar.gz' : 'ZIP'} file. FILE_NAME and FILE_PATH refer to that archive. Its name is the workspace root directory followed by _yyyyMMddHHmmss and the format extension.` : 'Upload mode: individual files. When multiple files are selected, FILE_NAME and FILE_PATH are empty.',
+      profile.archiveEnabled ? `Upload mode: one ${profile.archiveFormat === 'tarGz' ? 'tar.gz' : 'ZIP'} file. FILE_NAME and FILE_PATH refer to that archive. Its name is the workspace root directory followed by _yyyyMMddHHmmss and the format extension.` : 'Upload mode: individual files. When multiple files are selected, FILE_NAME and FILE_PATH are empty.',
       'Do not assume any concrete remote path. Generate the command only; do not execute it.',
       'User request: ' + requirement.trim(),
     ].join('\n')
@@ -1180,15 +1299,30 @@ function DeploymentAiComposer({ archiveEnabled, archiveFormat, hasCommand, setti
   const riskText = suggestion ? ({ low: t('common.lowRisk'), medium: t('common.caution'), high: t('common.highRisk') } as const)[suggestion.riskLevel] : ''
   return <Modal title={t('deployment.aiAssist')} onClose={onClose} wide raised className="deployment-ai-modal"><div className="deployment-ai-dialog">
     <div className="deployment-ai-content">
-      {!settings.model.trim() ? <div className="deployment-ai-unconfigured"><span>{t('app.noAiModelConfigured')}</span><button type="button" className="secondary-button" onClick={onSettings}><SettingsIcon size={15} />{t('app.openAiSettings')}</button></div> : <>
-        <label className="deployment-ai-prompt">{t('deployment.aiPrompt')}<textarea autoFocus rows={3} maxLength={1800} value={requirement} placeholder={t('deployment.aiPlaceholder')} onChange={(event) => setRequirement(event.target.value)} onKeyDown={(event) => { if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') { event.preventDefault(); void generate() } }} /></label>
-        <div className="deployment-ai-actions"><span>{t('deployment.aiHint')}</span><button type="button" className="primary-button" disabled={loading || !requirement.trim()} onClick={() => void generate()}><WandSparkles size={15} />{loading ? t('app.generating') : t('app.generateCommand')}</button></div>
-        {error && <div className="ai-error" role="alert">{error}</div>}
-        {suggestion && <div className="deployment-ai-result"><div className="ai-result-heading"><div><strong>{t('app.generatedResult')}</strong><span className={'ai-risk ' + suggestion.riskLevel}>{riskText}</span></div></div><label>{t('deployment.aiEditResult')}<textarea rows={9} value={draftCommand} onChange={(event) => setDraftCommand(event.target.value)} spellCheck={false} /></label>{suggestion.explanation && <p>{suggestion.explanation}</p>}{suggestion.assumptions.length > 0 && <details className="ai-notes"><summary>{t('app.assumptions')} <span>{suggestion.assumptions.length}</span></summary><ul>{suggestion.assumptions.map((item) => <li key={item}>{item}</li>)}</ul></details>}{suggestion.warnings.length > 0 && <details className="ai-notes warning"><summary>{t('app.warnings')} <span>{suggestion.warnings.length}</span></summary><ul>{suggestion.warnings.map((item) => <li key={item}>{item}</li>)}</ul></details>}</div>}
-        <details className="deployment-preview-details deployment-ai-context"><summary>{t('deployment.aiContext')}</summary><pre className="deployment-code">{variableContext}</pre></details>
-      </>}
+      <label className="deployment-ai-prompt">{t('deployment.aiPrompt')}<textarea autoFocus rows={3} maxLength={4000} value={requirement} placeholder={t('deployment.aiPlaceholder')} onChange={(event) => { setRequirement(event.target.value); setError('') }} onKeyDown={(event) => { if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') { event.preventDefault(); void generate() } }} /></label>
+      <section className="deployment-ai-prompt-card">
+        <div className="deployment-ai-section-heading"><strong>{t('deployment.aiExternalPrompt')}</strong><button type="button" className="secondary-button" disabled={!effectivePrompt.trim()} onClick={() => void copyPrompt()}><Copy size={15} />{copied ? t('deployment.aiPromptCopied') : t('deployment.aiCopyPrompt')}</button></div>
+        <p className="deployment-upload-hint">{t('deployment.aiPromptHint')}</p>
+        <textarea rows={7} value={effectivePrompt} onChange={(event) => setPromptDraft(event.target.value)} spellCheck={false} aria-label={t('deployment.aiExternalPrompt')} />
+      </section>
+      <section className="deployment-ai-built-in">
+        <div className="deployment-ai-section-heading"><strong>{t('deployment.aiBuiltIn')}</strong>{settings.model.trim() && <button type="button" className="primary-button" disabled={loading || !requirement.trim()} onClick={() => void generate()}><WandSparkles size={15} />{loading ? t('app.generating') : t('app.generateCommand')}</button>}</div>
+        {!settings.model.trim() ? <div className="deployment-ai-unconfigured"><span>{t('app.noAiModelConfigured')}</span><button type="button" className="secondary-button" onClick={onSettings}><SettingsIcon size={15} />{t('app.openAiSettings')}</button></div> : <p className="deployment-upload-hint">{t('deployment.aiHint')}</p>}
+      </section>
+      {error && <div className="ai-error" role="alert">{error}</div>}
+      <section className="deployment-ai-script">
+        <div className="deployment-ai-section-heading"><strong>{t('deployment.aiScriptInput')}</strong><button type="button" className="secondary-button" onClick={() => void pasteScript()}><ClipboardPaste size={15} />{t('deployment.aiPasteClipboard')}</button></div>
+        <textarea rows={9} value={draftCommand} onChange={(event) => setDraftCommand(event.target.value)} spellCheck={false} placeholder={t('deployment.aiScriptPlaceholder')} aria-label={t('deployment.aiScriptInput')} />
+        {suggestion && <>
+          <p className="deployment-ai-result-note"><span className={'ai-risk ' + suggestion.riskLevel}>{riskText}</span></p>
+          {suggestion.explanation && <p>{suggestion.explanation}</p>}
+          {suggestion.assumptions.length > 0 && <details className="ai-notes"><summary>{t('app.assumptions')} <span>{suggestion.assumptions.length}</span></summary><ul>{suggestion.assumptions.map((item) => <li key={item}>{item}</li>)}</ul></details>}
+          {suggestion.warnings.length > 0 && <details className="ai-notes warning"><summary>{t('app.warnings')} <span>{suggestion.warnings.length}</span></summary><ul>{suggestion.warnings.map((item) => <li key={item}>{item}</li>)}</ul></details>}
+        </>}
+      </section>
+      <details className="deployment-preview-details deployment-ai-context"><summary>{t('deployment.aiContext')}</summary><pre className="deployment-code">{variableContext}</pre></details>
     </div>
-    <div className="deployment-ai-footer"><button type="button" className="secondary-button" onClick={onClose}>{t('common.cancel')}</button><button type="button" className="primary-button" disabled={!suggestion || !draftCommand.trim()} onClick={() => onUse(draftCommand)}>{hasCommand ? t('deployment.aiReplace') : t('deployment.aiUse')}</button></div>
+    <div className="deployment-ai-footer"><button type="button" className="secondary-button" onClick={onClose}>{t('common.cancel')}</button><button type="button" className="primary-button" disabled={!draftCommand.trim()} onClick={() => onUse(draftCommand)}>{hasCommand ? t('deployment.aiReplace') : t('deployment.aiUse')}</button></div>
   </div></Modal>
 }
 
@@ -1386,6 +1520,12 @@ function DeploymentDialog({ bookmark, sessionId, aiSettings, onOpenAiSettings, o
   const [validationAction, setValidationAction] = useState<'save' | 'deploy' | null>(null)
   const [tree, setTree] = useState<Record<string, DirectoryEntry[]>>({})
   const [expanded, setExpanded] = useState<Set<string>>(new Set())
+  const [fileSearch, setFileSearch] = useState('')
+  const [searchResult, setSearchResult] = useState<DeploymentSearchResult | null>(null)
+  const [searchLoading, setSearchLoading] = useState(false)
+  const searchRequestRef = useRef(0)
+  const [filesExpanded, setFilesExpanded] = useState(false)
+  const fileSearchRef = useRef<HTMLInputElement>(null)
   const [previewData, setPreviewData] = useState<DeploymentPreview | null>(null)
   const [previewProgress, setPreviewProgress] = useState<DeploymentPreviewProgress | null>(null)
   const [deploymentProgress, setDeploymentProgress] = useState<DeploymentProgress | null>(null)
@@ -1416,9 +1556,26 @@ function DeploymentDialog({ bookmark, sessionId, aiSettings, onOpenAiSettings, o
     if (event.type === 'deployment-progress' && event.payload.requestId === deploymentRequestIdRef.current) setDeploymentProgress(event.payload)
   }), [])
   useEffect(() => {
-    setTree({}); setExpanded(new Set())
+    setTree({}); setExpanded(new Set()); setFileSearch(''); setSearchResult(null); setFilesExpanded(false)
     if (profile.workspace) void window.api.deployments.tree(profile.workspace, '.').then((items) => setTree({ '.': items })).catch((error) => onError(errorMessage(error)))
   }, [profile.workspace])
+  useEffect(() => {
+    const query = fileSearch.trim()
+    const request = ++searchRequestRef.current
+    if (!profile.workspace || !query) { setSearchResult(null); setSearchLoading(false); return }
+    setSearchLoading(true); setSearchResult(null)
+    const timer = window.setTimeout(() => {
+      void window.api.deployments.search(profile.workspace, query).then((result) => {
+        if (searchRequestRef.current === request) { setSearchResult(result); setSearchLoading(false) }
+      }).catch((error) => {
+        if (searchRequestRef.current === request) { setSearchResult(null); setSearchLoading(false); onError(errorMessage(error)) }
+      })
+    }, 280)
+    return () => window.clearTimeout(timer)
+  }, [profile.workspace, fileSearch])
+  useEffect(() => {
+    if (filesExpanded) window.requestAnimationFrame(() => fileSearchRef.current?.focus())
+  }, [filesExpanded])
   useEffect(() => {
     if (!profiles.some((item) => item.id === profile.id)) { setRuns([]); return }
     const load = (): void => { void window.api.deployments.runsList(profile.id).then(setRuns).catch((error) => onError(errorMessage(error))) }
@@ -1548,10 +1705,20 @@ function DeploymentDialog({ bookmark, sessionId, aiSettings, onOpenAiSettings, o
     setProfile((current) => {
       let included = current.selection.included.filter((rule) => relative === '.' ? false : rule !== relative && !rule.startsWith(`${relative}/`))
       let excluded = current.selection.excluded.filter((rule) => relative === '.' ? false : rule !== relative && !rule.startsWith(`${relative}/`))
-      if (checked) { excluded = excluded.filter((rule) => rule !== '.' && !(relative === rule || relative.startsWith(`${rule}/`))); included = [...included, relative] }
-      else if (covered(relative, current.selection.included)) excluded = [...excluded, relative]
+      if (checked) { excluded = excluded.filter((rule) => rule !== '.' && !(relative === rule || relative.startsWith(`${rule}/`))); if (!covered(relative, included)) included = [...included, relative] }
+      else if (covered(relative, current.selection.included) && !excluded.includes(relative)) excluded = [...excluded, relative]
       return { ...current, selection: { included, excluded } }
     })
+    setPreviewData(null)
+  }
+  const removeSelectionRule = (list: 'included' | 'excluded', rule: string): void => {
+    profileTouchedRef.current = true
+    setProfile((current) => ({ ...current, selection: { ...current.selection, [list]: current.selection[list].filter((item) => item !== rule) } }))
+    setPreviewData(null)
+  }
+  const clearSelection = (): void => {
+    profileTouchedRef.current = true
+    setProfile((current) => ({ ...current, selection: { included: [], excluded: [] } }))
     setPreviewData(null)
   }
   const renderNodes = (parent: string): React.ReactNode => (tree[parent] ?? []).map((item) => {
@@ -1564,6 +1731,39 @@ function DeploymentDialog({ bookmark, sessionId, aiSettings, onOpenAiSettings, o
       {folder ? <>{expanded.has(relative) ? <FolderOpen size={15} className="deployment-file-icon deployment-folder-icon" /> : <Folder size={15} className="deployment-file-icon deployment-folder-icon" />}<button type="button" className="deployment-tree-name" onClick={() => toggleFolder(relative)}>{item.name}</button></> : <><File size={15} className="deployment-file-icon" /><span className={item.kind === 'symlink' ? 'muted' : ''}>{item.name}{item.kind === 'symlink' ? ' ↗' : ''}</span></>}
     </div>{folder && expanded.has(relative) && <ul className="deployment-tree-children">{renderNodes(relative)}</ul>}</li>
   })
+  const selectionRuleCount = profile.selection.included.length + profile.selection.excluded.length
+  const selectionSummary = selectionRuleCount === 0 ? t('deployment.noFiles') : t('deployment.selectionSummary', { included: profile.selection.included.length, excluded: profile.selection.excluded.length })
+  const renderSelectionBar = (): React.JSX.Element | null => selectionRuleCount === 0 ? null : <div className="deployment-selection-bar">
+    <span className="deployment-selection-summary">{selectionSummary}</span>
+    <div className="deployment-selection-chips">
+      {profile.selection.included.map((rule) => <button type="button" key={`included:${rule}`} className="deployment-selection-chip" title={t('deployment.removeRule', { path: rule === '.' ? t('deployment.wholeWorkspace') : rule })} onClick={() => removeSelectionRule('included', rule)}>{rule === '.' ? t('deployment.wholeWorkspace') : rule}<X size={12} /></button>)}
+      {profile.selection.excluded.map((rule) => <button type="button" key={`excluded:${rule}`} className="deployment-selection-chip excluded" title={t('deployment.removeRule', { path: rule === '.' ? t('deployment.wholeWorkspace') : rule })} onClick={() => removeSelectionRule('excluded', rule)}>{t('deployment.excludedRule', { path: rule === '.' ? t('deployment.wholeWorkspace') : rule })}<X size={12} /></button>)}
+    </div>
+    <button type="button" className="text-button" onClick={clearSelection}>{t('deployment.clearSelection')}</button>
+  </div>
+  const renderSearchField = (bindRef: boolean): React.JSX.Element => <div className="deployment-file-search">
+    <Search size={14} />
+    <input ref={bindRef ? fileSearchRef : undefined} value={fileSearch} onChange={(event) => setFileSearch(event.target.value)} placeholder={t('deployment.fileSearchPlaceholder')} aria-label={t('deployment.fileSearchPlaceholder')} />
+    {fileSearch && <button type="button" className="icon-button" title={t('deployment.fileSearchClear')} aria-label={t('deployment.fileSearchClear')} onClick={() => setFileSearch('')}><X size={14} /></button>}
+  </div>
+  const renderTree = (bindRootRef: boolean): React.JSX.Element => <div className="deployment-tree"><ul className="deployment-tree-list"><li className="deployment-tree-node deployment-tree-root"><div className="deployment-tree-row deployment-root-row"><span className="deployment-tree-spacer" /><input type="checkbox" aria-label={t('deployment.selectAllFiles')} checked={profile.selection.included.includes('.') && profile.selection.excluded.length === 0} ref={bindRootRef ? (element: HTMLInputElement | null) => { rootSelectionRef.current = element; if (element) element.indeterminate = profile.selection.included.includes('.') ? profile.selection.excluded.length > 0 : profile.selection.included.length > 0 } : undefined} onChange={(event) => select('.', event.target.checked)} /><FolderOpen size={15} className="deployment-file-icon deployment-folder-icon" /><strong title={profile.workspace}>{profile.workspace.split(/[\\/]/).filter(Boolean).pop() || profile.workspace}</strong></div><ul className="deployment-tree-children">{renderNodes('.')}</ul></li></ul></div>
+  const renderSearchResults = (): React.JSX.Element => {
+    if (searchLoading) return <div className="deployment-search-state">{t('deployment.fileSearchSearching')}</div>
+    if (!searchResult || searchResult.items.length === 0) return <div className="deployment-search-state">{t('deployment.fileSearchNoResults')}</div>
+    return <div className="deployment-search-results">
+      {searchResult.truncated && <p className="deployment-search-truncated">{t('deployment.fileSearchTruncated', { count: searchResult.items.length })}</p>}
+      {searchResult.items.map((item) => {
+        const state = selectionState(item.path, item.kind)
+        const directory = item.path.includes('/') ? item.path.slice(0, item.path.lastIndexOf('/')) : ''
+        return <div className={`deployment-search-row${state.checked ? ' selected' : ''}`} key={item.path} onClick={(event) => { if (!(event.target instanceof HTMLInputElement)) select(item.path, !state.checked) }}>
+          <input type="checkbox" aria-label={item.path} disabled={item.kind !== 'file' && item.kind !== 'directory'} checked={state.checked} ref={(element) => { if (element) element.indeterminate = state.mixed }} onChange={(event) => select(item.path, event.target.checked)} />
+          {item.kind === 'directory' ? <Folder size={15} className="deployment-file-icon deployment-folder-icon" /> : <File size={15} className="deployment-file-icon" />}
+          <span className="deployment-search-path" title={item.path}><strong>{item.name}</strong>{directory && <small>{directory}</small>}</span>
+          {item.size !== undefined && <small className="deployment-search-size">{formatFileSize(item.size)}</small>}
+        </div>
+      })}
+    </div>
+  }
   const refreshRuns = async (): Promise<void> => { setRuns(await window.api.deployments.runsList(profile.id)) }
   const preview = async (): Promise<void> => {
     if (!validateAction('deploy')) return
@@ -1635,7 +1835,7 @@ function DeploymentDialog({ bookmark, sessionId, aiSettings, onOpenAiSettings, o
     void window.api.deployments.runGet(viewRunId).then((details) => { if (active && details) setRun(details) }).catch((error) => { if (active) onError(errorMessage(error)) })
     return () => { active = false }
   }, [view, viewRunId, viewedRunStatus, run?.id])
-  const switchProfile = (next: DeploymentProfile): void => { previewRequestIdRef.current = null; deploymentRequestIdRef.current = null; setPreviewProgress(null); setDeploymentProgress(null); setBusy(false); const selected = withHookDefaults(next); savedProfileRef.current = selected; profileTouchedRef.current = true; setProfile(selected); setPreviewData(null); setRun(null); setViewRunId(null); setHistoryRun(null); setRuns([]); setSelectedRuns(new Set()); setAiComposerOpen(false); setEditorExpanded(false); setValidationAction(null); setView('deploy') }
+  const switchProfile = (next: DeploymentProfile): void => { previewRequestIdRef.current = null; deploymentRequestIdRef.current = null; setPreviewProgress(null); setDeploymentProgress(null); setBusy(false); const selected = withHookDefaults(next); savedProfileRef.current = selected; profileTouchedRef.current = true; setProfile(selected); setPreviewData(null); setRun(null); setViewRunId(null); setHistoryRun(null); setRuns([]); setSelectedRuns(new Set()); setAiComposerOpen(false); setEditorExpanded(false); setFilesExpanded(false); setFileSearch(''); setSearchResult(null); setValidationAction(null); setView('deploy') }
   const requestSwitchProfile = async (next: DeploymentProfile): Promise<void> => { if (next.id !== profile.id && await discardChanges()) switchProfile(next) }
   const chooseWorkspace = async (): Promise<void> => {
     try {
@@ -1643,6 +1843,7 @@ function DeploymentDialog({ bookmark, sessionId, aiSettings, onOpenAiSettings, o
       if (!path || (window.api.platform === 'win32' ? path.replaceAll('\\', '/').toLowerCase() === profile.workspace.replaceAll('\\', '/').toLowerCase() : path === profile.workspace)) return
       if (profile.selection.included.length > 0 && !await onConfirm({ title: t('deployment.changeWorkspaceTitle'), message: t('deployment.changeWorkspaceMessage'), kind: 'warning', confirmLabel: t('deployment.changeWorkspace') })) return
       profileTouchedRef.current = true
+      setFileSearch(''); setSearchResult(null)
       setProfile((current) => ({ ...current, workspace: path, selection: { included: [], excluded: [] } })); setPreviewData(null)
     } catch (error) { onError(errorMessage(error)) }
   }
@@ -1704,8 +1905,15 @@ function DeploymentDialog({ bookmark, sessionId, aiSettings, onOpenAiSettings, o
           <label>{t('deployment.workspace')}<div className="input-button"><input readOnly value={profile.workspace} placeholder={t('deployment.noWorkspace')} title={profile.workspace} /><button ref={workspaceButtonRef} className="secondary-button" onClick={() => void chooseWorkspace()}>{profile.workspace ? t('deployment.changeWorkspace') : t('common.choose')}</button></div>{fieldIssue('workspace') && <small className="deployment-field-error">{fieldIssue('workspace')}</small>}</label>
         </div>
         <section className="deployment-file-panel">
-          <header><strong>{t('deployment.filesHeading')}</strong>{profile.workspace && <small>{t('deployment.selectionHint')}</small>}</header>
-          {profile.workspace ? <><div className="deployment-tree"><ul className="deployment-tree-list"><li className="deployment-tree-node deployment-tree-root"><div className="deployment-tree-row deployment-root-row"><span className="deployment-tree-spacer" /><input type="checkbox" aria-label={t('deployment.selectAllFiles')} checked={profile.selection.included.includes('.') && profile.selection.excluded.length === 0} ref={(element) => { rootSelectionRef.current = element; if (element) element.indeterminate = profile.selection.included.includes('.') ? profile.selection.excluded.length > 0 : profile.selection.included.length > 0 }} onChange={(event) => select('.', event.target.checked)} /><FolderOpen size={15} className="deployment-file-icon deployment-folder-icon" /><strong title={profile.workspace}>{profile.workspace.split(/[\\/]/).filter(Boolean).pop() || profile.workspace}</strong></div><ul className="deployment-tree-children">{renderNodes('.')}</ul></li></ul></div>{previewData && <footer>{t('deployment.selected', { count: previewData.files.length, size: formatFileSize(previewData.totalSize) })}</footer>}</> : <div className="deployment-empty"><strong>{t('deployment.emptyWorkspaceTitle')}</strong><p>{t('deployment.emptyWorkspaceHint')}</p></div>}
+          <header>
+            <div className="deployment-file-heading"><strong>{t('deployment.filesHeading')}</strong>{profile.workspace && <small>{t('deployment.selectionHint')}</small>}</div>
+            {profile.workspace && <div className="deployment-file-tools">{renderSearchField(false)}<button type="button" className="secondary-button deployment-file-icon-button" title={t('deployment.expandFiles')} aria-label={t('deployment.expandFiles')} onClick={() => setFilesExpanded(true)}><Maximize2 size={15} /></button></div>}
+          </header>
+          {profile.workspace ? <>
+            {!filesExpanded && renderSelectionBar()}
+            <div className="deployment-file-body">{!filesExpanded && (fileSearch.trim() ? renderSearchResults() : renderTree(true))}</div>
+            <footer className="deployment-file-footer"><span>{selectionSummary}</span><span>{previewData ? t('deployment.selected', { count: previewData.files.length, size: formatFileSize(previewData.totalSize) }) : t('deployment.selectionAfterPreview')}</span></footer>
+          </> : <div className="deployment-empty"><strong>{t('deployment.emptyWorkspaceTitle')}</strong><p>{t('deployment.emptyWorkspaceHint')}</p></div>}
         </section>
         {fieldIssue('selection') && <small className="deployment-field-error">{fieldIssue('selection')}</small>}
       </section>
@@ -1776,12 +1984,21 @@ function DeploymentDialog({ bookmark, sessionId, aiSettings, onOpenAiSettings, o
         {view === 'run' && shownRun && !['succeeded', 'failed', 'cancelled', 'awaiting-confirmation'].includes(shownRun.status) && <button className="danger-button" onClick={() => void cancel(shownRun.id)}>{t('deployment.cancelRun')}</button>}
       </div>
     </div>
+    {filesExpanded && profile.workspace && <div className="deployment-file-overlay" role="dialog" aria-modal="true" aria-label={t('deployment.filesHeading')} onKeyDown={(event) => { if (event.key === 'Escape') { event.stopPropagation(); setFilesExpanded(false) } }}>
+      <header className="deployment-file-overlay-header">
+        <div className="deployment-file-heading"><strong>{t('deployment.filesHeading')}</strong><small>{t('deployment.selectionHint')}</small></div>
+        <div className="deployment-file-tools">{renderSearchField(true)}<button type="button" className="secondary-button deployment-file-icon-button" title={t('deployment.collapseFiles')} aria-label={t('deployment.collapseFiles')} onClick={() => setFilesExpanded(false)}><Minimize2 size={15} /></button></div>
+      </header>
+      {renderSelectionBar()}
+      <div className="deployment-file-overlay-body">{fileSearch.trim() ? renderSearchResults() : renderTree(false)}</div>
+      <footer className="deployment-file-overlay-footer"><span>{selectionSummary}</span><span>{previewData ? t('deployment.selected', { count: previewData.files.length, size: formatFileSize(previewData.totalSize) }) : t('deployment.selectionAfterPreview')}</span></footer>
+    </div>}
     {editorExpanded && <div className="deployment-editor-overlay" role="dialog" aria-modal="true" aria-label={t('deployment.shellCommand')} onKeyDown={(event) => { if (event.key === 'Escape') { event.stopPropagation(); toggleEditorExpanded() } }}>
       <div className="deployment-editor-header"><strong>{t('deployment.shellCommand')}</strong><button type="button" className="secondary-button" onClick={() => setAiComposerOpen(true)}><WandSparkles size={15} />{t('deployment.aiAssist')}</button></div>
       <div className="deployment-editor-large-wrap"><textarea ref={shellEditorRef} className="deployment-editor-large" value={profile.shellTemplate} onChange={(event) => set('shellTemplate', event.target.value)} spellCheck={false} aria-label={t('deployment.shellCommand')} /><button type="button" className="icon-button deployment-editor-corner-button" title={t('deployment.collapseEditor')} aria-label={t('deployment.collapseEditor')} aria-expanded={editorExpanded} onClick={toggleEditorExpanded}><Minimize2 size={17} /></button></div>
       <div className="deployment-editor-bottom"><p>{t('deployment.variableHint')}</p><div className="deployment-editor-variables">{deploymentVariables.map((variable) => <button type="button" className="secondary-button" key={variable.name} title={t(variable.descriptionKey)} onClick={() => insertShellVariable(variable.name)}>{`{{${variable.name}}}`}</button>)}</div>{profile.shellTemplate.trim() && <label className="check-label"><input type="checkbox" checked={profile.confirmManual} onChange={(event) => set('confirmManual', event.target.checked)} />{t('deployment.confirmManual')}</label>}</div>
     </div>}
-    {aiComposerOpen && <DeploymentAiComposer archiveEnabled={profile.archiveEnabled} archiveFormat={profile.archiveFormat ?? 'zip'} hasCommand={Boolean(profile.shellTemplate.trim())} settings={aiSettings} onSettings={onOpenAiSettings} onClose={closeAiComposer} onUse={(command) => { set('shellTemplate', command); closeAiComposer() }} />}
+    {aiComposerOpen && <DeploymentAiComposer profile={profile} previewData={previewData} hasCommand={Boolean(profile.shellTemplate.trim())} settings={aiSettings} onSettings={onOpenAiSettings} onClose={closeAiComposer} onUse={(command) => { set('shellTemplate', command); closeAiComposer() }} />}
     {importBundle && <DeploymentImportDialog bundle={importBundle} target={bookmark} onClose={() => setImportBundle(null)} onImported={(items) => { const first = items[0]; if (!first) return; setProfiles((current) => [...items, ...current]); switchProfile(first); setImportBundle(null); onNotice(t('deployment.importedTasks', { count: items.length })) }} onError={onError} />}
   </div></Modal>
 }

@@ -141,6 +141,18 @@ export interface DeploymentFile {
   sha256: string
 }
 
+export interface DeploymentSearchItem {
+  path: string
+  name: string
+  kind: DirectoryEntry['kind']
+  size?: number
+}
+
+export interface DeploymentSearchResult {
+  items: DeploymentSearchItem[]
+  truncated: boolean
+}
+
 export interface DeploymentPreview {
   files: DeploymentFile[]
   totalSize: number
@@ -485,6 +497,7 @@ export interface AppApi {
     pickBundle(): Promise<DeploymentBundle | null>
     importBundle(bookmarkId: string, tasks: DeploymentProfile[]): Promise<DeploymentProfile[]>
     tree(workspace: string, path: string): Promise<DirectoryEntry[]>
+    search(workspace: string, query: string): Promise<DeploymentSearchResult>
     preview(profile: DeploymentProfile, requestId: string): Promise<DeploymentPreview>
     execute(id: string, sessionId?: string, archiveFileName?: string, requestId?: string): Promise<DeploymentRun>
     confirm(runId: string): Promise<DeploymentRun>

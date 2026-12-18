@@ -227,6 +227,7 @@ pub fn run() {
             deployments_pick_bundle,
             deployments_import_bundle,
             deployments_tree,
+            deployments_search,
             deployments_preview,
             deployments_execute,
             deployments_confirm,
